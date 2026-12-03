@@ -1115,7 +1115,7 @@ async function loadSpp(personId){
   const body=el('spp-body'), sel=el('spp-sel');
   const {data,error}=await sb.from('spp_profiles')
     .select('id,data_rilevazione,asse1_sessualita,asse2_lateralita,asse3_bisogni,asse4_foglietto,asse5_intensita,asse6_reciprocita,note')
-    .eq('person_id',personId).order('data_rilevazione',{ascending:false});
+    .eq('person_id',personId).order('data_rilevazione',{ascending:false}).order('created_at',{ascending:false});
   if(error){ body.innerHTML=`<div class="empty">Errore: ${error.message}</div>`; sel.style.display='none'; return; }
   SPP_ROWS=data||[];
   if(!SPP_ROWS.length){ body.innerHTML=`<div class="empty" style="padding:14px;">Nessuna rilevazione. ${(ME.ruolo!=='consulente_limitato')?'Creane una con "+ Nuova verifica".':''}</div>`; sel.style.display='none'; return; }

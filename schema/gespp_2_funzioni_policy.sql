@@ -324,7 +324,7 @@ begin
     with ultima_spp as (
         select distinct on (person_id) person_id, asse1_sessualita, asse2_lateralita, asse3_bisogni,
             asse4_foglietto, asse5_intensita, asse6_reciprocita
-        from public.spp_profiles order by person_id, data_rilevazione desc
+        from public.spp_profiles order by person_id, data_rilevazione desc, created_at desc
     )
     select p.nome||' '||p.cognome, c.ragione_sociale, pat.denominazione,
         s.asse1_sessualita, s.asse2_lateralita, s.asse3_bisogni, s.asse4_foglietto, s.asse5_intensita, s.asse6_reciprocita,
@@ -380,7 +380,7 @@ with (security_invoker = true) as
 with ultima_spp as (
     select distinct on (person_id) person_id, asse1_sessualita, asse2_lateralita, asse3_bisogni,
         asse4_foglietto, asse5_intensita, asse6_reciprocita
-    from public.spp_profiles order by person_id, data_rilevazione desc
+    from public.spp_profiles order by person_id, data_rilevazione desc, created_at desc
 )
 select pat.denominazione,
     s.asse1_sessualita, s.asse2_lateralita, s.asse3_bisogni, s.asse4_foglietto, s.asse5_intensita, s.asse6_reciprocita,
