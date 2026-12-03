@@ -137,6 +137,15 @@ create table public.spp_profiles (
     asse4_foglietto   text,
     asse5_intensita   text,
     asse6_reciprocita reciprocita_t,
+    -- data in cui l'asse è stato spiegato alla persona (null = non ancora).
+    -- Spuntata dalla scheda solo sull'ultima rilevazione; una nuova verifica
+    -- la ricopia per gli assi rimasti uguali, la azzera per quelli cambiati.
+    asse1_spiegato    date,
+    asse2_spiegato    date,
+    asse3_spiegato    date,
+    asse4_spiegato    date,
+    asse5_spiegato    date,
+    asse6_spiegato    date,
     note              text,
     created_at        timestamptz not null default now(),
 

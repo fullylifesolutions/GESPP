@@ -80,6 +80,12 @@
   .sub-item:last-child{border-bottom:none;}
   .sub-item .m{flex:1;font-size:14px;}
   .sub-item .m .d{font-size:12px;color:var(--ink-soft);}
+  /* SPP: asse già spiegato alla persona */
+  .sub-item.spp-done{background:var(--ok-bg);border-radius:6px;padding-left:8px;padding-right:8px;}
+  .sub-item.spp-done .m .d{color:var(--ok-ink);}
+  .spp-chk{font-size:12px;font-family:var(--ui);color:var(--ink-soft);display:inline-flex;align-items:center;gap:5px;cursor:pointer;white-space:nowrap;}
+  .spp-chk input{width:auto;margin:0;}
+  .spp-done .spp-chk{color:var(--ok-ink);font-weight:600;}
   .tag-main{font-size:11px;padding:2px 8px;border-radius:12px;background:#eef4f7;color:var(--accent-ink);}
   .modal-bg{display:none;position:fixed;inset:0;background:rgba(20,30,40,.35);align-items:center;justify-content:center;padding:20px;z-index:10;}
   .modal-bg.open{display:flex;}
@@ -1111,10 +1117,19 @@ async function loadPersonBookings(p){
 }
 
 let SPP_ROWS=[];
+// i 6 assi: colonna del valore e colonna "spiegato il" (data o null)
+const SPP_AXES=[
+  {n:1, k:'asse1_sessualita',  lab:'1 · Sessualità / genere'},
+  {n:2, k:'asse2_lateralita',  lab:'2 · Lateralità'},
+  {n:3, k:'asse3_bisogni',     lab:'3 · Bisogni'},
+  {n:4, k:'asse4_foglietto',   lab:'4 · Foglietto embrionale'},
+  {n:5, k:'asse5_intensita',   lab:'5 · Intensità'},
+  {n:6, k:'asse6_reciprocita', lab:'6 · Reciprocità'}
+];
 async function loadSpp(personId){
   const body=el('spp-body'), sel=el('spp-sel');
   const {data,error}=await sb.from('spp_profiles')
-    .select('id,data_rilevazione,asse1_sessualita,asse2_lateralita,asse3_bisogni,asse4_foglietto,asse5_intensita,asse6_reciprocita,note')
+    .select('id,data_rilevazione,asse1_sessualita,asse2_lateralita,asse3_bisogni,asse4_foglietto,asse5_intensita,asse6_reciprocita,asse1_spiegato,asse2_spiegato,asse3_spiegato,asse4_spiegato,asse5_spiegato,asse6_spiegato,note')
     .eq('person_id',personId).order('data_rilevazione',{ascending:false}).order('created_at',{ascending:false});
   if(error){ body.innerHTML=`<div class="empty">Errore: ${error.message}</div>`; sel.style.display='none'; return; }
   SPP_ROWS=data||[];
@@ -1127,15 +1142,36 @@ async function loadSpp(personId){
 }
 function renderSppDetail(id){
   const r=SPP_ROWS.find(x=>x.id===id); if(!r) return;
-  const row=(lab,val)=>`<div class="sub-item"><div class="m"><div class="d">${lab}</div><div>${val?escapeHtml(val):'<span style="color:var(--ink-soft)">—</span>'}</div></div></div>`;
+  // la spunta "spiegato" si modifica solo sull'ultima rilevazione e solo da chi
+  // può scrivere; le rilevazioni precedenti la mostrano in sola lettura
+  const editable = SPP_ROWS[0].id===r.id && (ME.ruolo==='admin'||ME.ruolo==='consulente');
+  const row=a=>{
+    const val=r[a.k], sp=r['asse'+a.n+'_spiegato'];
+    const chk = editable
+      ? `<label class="spp-chk" title="Segna quando l'asse è stato spiegato"><input type="checkbox" data-asse="${a.n}" ${sp?'checked':''}> Spiegato</label>`
+      : (sp?'<span class="spp-chk">✓</span>':'');
+    return `<div class="sub-item${sp?' spp-done':''}"><div class="m"><div class="d">${a.lab}${sp?' · spiegato il '+fmtDate(sp):''}</div><div>${val?escapeHtml(val):'<span style="color:var(--ink-soft)">—</span>'}</div></div>${chk}</div>`;
+  };
   el('spp-body').innerHTML = `
-    ${row('1 · Sessualità / genere', r.asse1_sessualita)}
-    ${row('2 · Lateralità', r.asse2_lateralita)}
-    ${row('3 · Bisogni', r.asse3_bisogni)}
-    ${row('4 · Foglietto embrionale', r.asse4_foglietto)}
-    ${row('5 · Intensità', r.asse5_intensita)}
-    ${row('6 · Reciprocità', r.asse6_reciprocita)}
+    ${SPP_AXES.map(row).join('')}
     ${r.note?`<div class="sub-item"><div class="m"><div class="d">Note</div><div class="pre">${escapeHtml(r.note)}</div></div></div>`:''}`;
+  if(editable) el('spp-body').querySelectorAll('input[data-asse]').forEach(cb=>
+    cb.addEventListener('change', ()=>toggleSppSpiegato(r.id, cb.dataset.asse, cb)));
+}
+// spunta/toglie "spiegato" su un asse: salva subito la data di oggi (o null)
+async function toggleSppSpiegato(id, n, cb){
+  const col='asse'+n+'_spiegato', val=cb.checked?localToday():null;
+  cb.disabled=true;
+  // .select() per accorgersi di un update bloccato dalla RLS (0 righe, nessun errore)
+  const {data,error}=await sb.from('spp_profiles').update({[col]:val}).eq('id',id).select('id');
+  cb.disabled=false;
+  if(error||!data||!data.length){
+    cb.checked=!cb.checked;
+    alert('Salvataggio non riuscito'+(error?': '+error.message:' (permessi insufficienti).'));
+    return;
+  }
+  const r=SPP_ROWS.find(x=>x.id===id); if(r) r[col]=val;
+  renderSppDetail(id);
 }
 
 // crea nuova rilevazione, precompilata con l'ultima (verifica nel tempo)
@@ -1167,6 +1203,13 @@ async function saveSpp(){
     asse6_reciprocita:el('spp-a6').value||null,
     note:el('spp-note').value.trim()||null
   };
+  // "spiegato" si ricopia dall'ultima rilevazione solo per gli assi rimasti
+  // uguali; un asse cambiato va rispiegato e riparte senza spunta
+  const last = SPP_ROWS.length ? SPP_ROWS[0] : null;
+  if(last) SPP_AXES.forEach(a=>{
+    const sp=last['asse'+a.n+'_spiegato'];
+    if(sp && (last[a.k]||null)===payload[a.k]) payload['asse'+a.n+'_spiegato']=sp;
+  });
   const btn=el('msp-save'); btn.disabled=true; btn.textContent='Salvataggio…';
   const {error}=await sb.from('spp_profiles').insert(payload);
   btn.disabled=false; btn.textContent='Salva rilevazione';
