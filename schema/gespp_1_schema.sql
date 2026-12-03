@@ -259,6 +259,9 @@ create table public.meetings (
     consultant_id uuid not null references public.app_users(id),
     data_ora      timestamptz not null,
     durata_min    integer,
+    argomento_persona   text,  -- argomento portato dalla persona (breve)
+    temi_affrontati     text,  -- breve
+    immagini_utilizzate text,  -- breve
     sintesi       text,
     created_at    timestamptz not null default now()
 );
@@ -500,6 +503,9 @@ create table if not exists public.team_meetings (
     consultant_id uuid not null references public.app_users(id),
     data_ora      timestamptz not null,
     durata_min    integer,
+    argomento_persona   text,  -- argomento portato dal gruppo (breve)
+    temi_affrontati     text,  -- breve
+    immagini_utilizzate text,  -- breve
     sintesi       text,
     created_at    timestamptz not null default now()
 );

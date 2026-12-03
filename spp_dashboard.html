@@ -421,8 +421,14 @@
     <div><label>Data e ora *</label><input type="datetime-local" id="m-dataora"></div>
     <div><label>Durata (min)</label><input type="number" id="m-durata" placeholder="es. 60"></div>
   </div>
-  <label>Sintesi</label>
-  <textarea id="m-sintesi" rows="3" placeholder="Temi affrontati e azioni…"></textarea>
+  <label>Argomento portato dalla persona</label>
+  <textarea id="m-argomento" rows="3"></textarea>
+  <label>Temi affrontati</label>
+  <textarea id="m-temi" rows="3"></textarea>
+  <label>Immagini utilizzate</label>
+  <textarea id="m-immagini" rows="3"></textarea>
+  <label>Sintesi dell'incontro</label>
+  <textarea id="m-sintesi" rows="6" placeholder="Sintesi e azioni…"></textarea>
   <p style="font-size:11px;color:var(--ink-soft);margin:0 0 12px;">Annotare temi e azioni, non trascrizioni testuali dei colloqui.</p>
   <div class="modal-actions"><button class="ghost" id="mm-cnote" style="margin-right:auto;">+ Nota azienda</button><button class="ghost" id="mm-cancel">Annulla</button><button class="primary" id="mm-save">Salva</button></div>
 </div></div>
@@ -462,8 +468,14 @@
     <div><label>Data e ora *</label><input type="datetime-local" id="tm-dataora"></div>
     <div><label>Durata (min)</label><input type="number" id="tm-durata" placeholder="es. 90"></div>
   </div>
-  <label>Sintesi</label>
-  <textarea id="tm-sintesi" rows="3" placeholder="Temi affrontati, attività svolte…"></textarea>
+  <label>Argomento portato dal gruppo</label>
+  <textarea id="tm-argomento" rows="3"></textarea>
+  <label>Temi affrontati</label>
+  <textarea id="tm-temi" rows="3"></textarea>
+  <label>Immagini utilizzate</label>
+  <textarea id="tm-immagini" rows="3"></textarea>
+  <label>Sintesi dell'incontro</label>
+  <textarea id="tm-sintesi" rows="6" placeholder="Sintesi e attività svolte…"></textarea>
   <div class="modal-actions"><button class="ghost" id="tmm-cnote" style="margin-right:auto;">+ Nota azienda</button><button class="ghost" id="tmm-cancel">Annulla</button><button class="primary" id="tmm-save">Salva</button></div>
 </div></div>
 
@@ -2863,21 +2875,43 @@ function setupAutosave(){
 
 // ---------- INCONTRI ----------
 let EDIT_MEETING=null;
+// i quattro riquadri di testo dell'incontro, uguali per incontri individuali
+// (meetings, campi m-*) e di gruppo (team_meetings, campi tm-*): colonna,
+// suffisso del campo nella finestra, etichetta (cambia solo il primo)
+const MEET_FIELDS=[
+  {k:'argomento_persona',   id:'argomento', lab:'Argomento portato dalla persona'},
+  {k:'temi_affrontati',     id:'temi',      lab:'Temi affrontati'},
+  {k:'immagini_utilizzate', id:'immagini',  lab:'Immagini utilizzate'},
+  {k:'sintesi',             id:'sintesi',   lab:"Sintesi dell'incontro"}
+];
+const TEAM_MEET_FIELDS=MEET_FIELDS.map(f=>f.k==='argomento_persona'?{...f,lab:'Argomento portato dal gruppo'}:f);
+const MEET_COLS=MEET_FIELDS.map(f=>f.k).join(',');
+// in elenco: solo i riquadri compilati, con l'etichetta in grassetto
+function meetSummary(m,fields){
+  const parts=(fields||MEET_FIELDS).filter(f=>m[f.k]).map(f=>`<b>${f.lab}:</b> ${escapeHtml(m[f.k])}`);
+  return parts.length?parts.join('\n'):'—';
+}
+// in Visualizza: tutti e quattro i riquadri, anche vuoti
+function meetViewHtml(m,fields){
+  return (fields||MEET_FIELDS).map(f=>`<div style="font-size:12px;font-weight:600;color:var(--ink-soft);margin:12px 0 4px;">${f.lab}</div>${viewText(m[f.k])}`).join('');
+}
+function meetFill(prefix,m){ MEET_FIELDS.forEach(f=>{ el(prefix+f.id).value=(m&&m[f.k])||''; }); }
+function meetRead(prefix,payload){ MEET_FIELDS.forEach(f=>{ payload[f.k]=el(prefix+f.id).value.trim()||null; }); return payload; }
 async function loadMeetings(personId){
   const body=el('meet-body');
   const canWrite=ME.ruolo==='admin'||ME.ruolo==='consulente';
-  const {data,error}=await sb.from('meetings').select('id,data_ora,durata_min,sintesi').eq('person_id',personId).order('data_ora',{ascending:false});
+  const {data,error}=await sb.from('meetings').select('id,data_ora,durata_min,'+MEET_COLS).eq('person_id',personId).order('data_ora',{ascending:false});
   if(error){ body.innerHTML=`<div class="empty">Errore: ${error.message}</div>`; return; }
   if(!data||!data.length){ body.innerHTML=`<div class="empty" style="padding:14px;">Nessun incontro registrato.</div>`; return; }
   body.innerHTML=data.map(m=>`<div class="sub-item meet-item">
     <div class="meet-head"><span class="when">${fmtDateTime(m.data_ora)}${m.durata_min?' · '+m.durata_min+' min':''}</span>
     <button class="ghost small meet-view" data-id="${m.id}">Visualizza</button>
     ${canWrite?'<button class="ghost small meet-edit" data-id="'+m.id+'">Modifica</button> <button class="ghost small danger meet-del" data-id="'+m.id+'">Elimina</button>':''}</div>
-    <div class="meet-txt">${escapeHtml(m.sintesi||'—')}</div></div>`).join('');
+    <div class="meet-txt">${meetSummary(m)}</div></div>`).join('');
   body.querySelectorAll('.meet-view').forEach(b=>b.addEventListener('click',()=>{
     const m=data.find(x=>x.id===b.dataset.id), p=CURRENT_PERSON_OBJ;
     openViewer('Incontro del '+fmtDateTime(m.data_ora)+(m.durata_min?' · '+m.durata_min+' min':''), p?p.nome+' '+p.cognome:'',
-      viewText(m.sintesi), canWrite?()=>openMeetingModal(m.id):null);
+      meetViewHtml(m), canWrite?()=>openMeetingModal(m.id):null);
   }));
   if(canWrite){
     body.querySelectorAll('.meet-edit').forEach(b=>b.addEventListener('click',()=>openMeetingModal(b.dataset.id)));
@@ -2888,14 +2922,16 @@ async function openMeetingModal(id){
   EDIT_MEETING=id||null; el('mm-msg').className='msg';
   el('mm-title').textContent = id?'Modifica incontro':'Nuovo incontro';
   if(id){
-    const {data:m}=await sb.from('meetings').select('data_ora,durata_min,sintesi').eq('id',id).single();
+    const {data:m}=await sb.from('meetings').select('data_ora,durata_min,'+MEET_COLS).eq('id',id).single();
     if(m){
       // converte ISO -> formato datetime-local
       el('m-dataora').value = m.data_ora ? localDateTimeInput(m.data_ora) : '';
-      el('m-durata').value = m.durata_min||''; el('m-sintesi').value = m.sintesi||'';
+      el('m-durata').value = m.durata_min||'';
+      meetFill('m-',m);
     }
   } else {
-    el('m-dataora').value=localDateTimeInput(new Date()); el('m-durata').value=''; el('m-sintesi').value='';
+    el('m-dataora').value=localDateTimeInput(new Date()); el('m-durata').value='';
+    meetFill('m-',null);
   }
   el('modal-meeting').classList.add('open');
 }
@@ -2909,9 +2945,9 @@ async function saveMeeting(auto){
   const payload={
     person_id:CURRENT_PERSON, consultant_id:ME.id,
     data_ora:new Date(el('m-dataora').value).toISOString(),
-    durata_min:el('m-durata').value?parseInt(el('m-durata').value):null,
-    sintesi:el('m-sintesi').value.trim()||null
+    durata_min:el('m-durata').value?parseInt(el('m-durata').value):null
   };
+  meetRead('m-',payload);
   const btn=el('mm-save'); if(!auto){ btn.disabled=true; btn.textContent='Salvataggio…'; }
   let err, row;
   if(EDIT_MEETING){ ({error:err}=await sb.from('meetings').update(payload).eq('id',EDIT_MEETING)); }
@@ -3190,18 +3226,18 @@ async function saveTeamAssign(){
 // ---------- INCONTRI DI GRUPPO ----------
 async function loadTeamMeetings(teamId,canWrite){
   const box=el('team-meetings-list');
-  const {data,error}=await sb.from('team_meetings').select('id,data_ora,durata_min,sintesi').eq('team_id',teamId).order('data_ora',{ascending:false});
+  const {data,error}=await sb.from('team_meetings').select('id,data_ora,durata_min,'+MEET_COLS).eq('team_id',teamId).order('data_ora',{ascending:false});
   if(error){ box.innerHTML=`<div class="empty">Errore: ${error.message}</div>`; return; }
   if(!data||!data.length){ box.innerHTML=`<div class="empty" style="padding:14px;">Nessun incontro di gruppo registrato.</div>`; return; }
   box.innerHTML=data.map(m=>`<div class="sub-item meet-item">
     <div class="meet-head"><span class="when">${fmtDateTime(m.data_ora)}${m.durata_min?' · '+m.durata_min+' min':''}</span>
     <button class="ghost small tmeet-view" data-id="${m.id}">Visualizza</button>
     ${canWrite?'<button class="ghost small tmeet-edit" data-id="'+m.id+'">Modifica</button> <button class="ghost small danger tmeet-del" data-id="'+m.id+'">Elimina</button>':''}</div>
-    <div class="meet-txt">${escapeHtml(m.sintesi||'—')}</div></div>`).join('');
+    <div class="meet-txt">${meetSummary(m,TEAM_MEET_FIELDS)}</div></div>`).join('');
   box.querySelectorAll('.tmeet-view').forEach(b=>b.addEventListener('click',()=>{
     const m=data.find(x=>x.id===b.dataset.id);
     openViewer('Incontro di gruppo del '+fmtDateTime(m.data_ora)+(m.durata_min?' · '+m.durata_min+' min':''), CURRENT_TEAM_NOME,
-      viewText(m.sintesi), canWrite?()=>openTeamMeetingModal(m.id):null);
+      meetViewHtml(m,TEAM_MEET_FIELDS), canWrite?()=>openTeamMeetingModal(m.id):null);
   }));
   if(canWrite){
     box.querySelectorAll('.tmeet-edit').forEach(b=>b.addEventListener('click',()=>openTeamMeetingModal(b.dataset.id)));
@@ -3212,9 +3248,9 @@ async function openTeamMeetingModal(id){
   EDIT_TEAM_MEETING=id||null; el('tmm-msg').className='msg';
   el('tmm-title').textContent = id?'Modifica incontro':'Nuovo incontro di gruppo';
   if(id){
-    const {data:m}=await sb.from('team_meetings').select('data_ora,durata_min,sintesi').eq('id',id).single();
-    if(m){ el('tm-dataora').value = m.data_ora ? localDateTimeInput(m.data_ora) : ''; el('tm-durata').value = m.durata_min||''; el('tm-sintesi').value = m.sintesi||''; }
-  } else { el('tm-dataora').value=localDateTimeInput(new Date()); el('tm-durata').value=''; el('tm-sintesi').value=''; }
+    const {data:m}=await sb.from('team_meetings').select('data_ora,durata_min,'+MEET_COLS).eq('id',id).single();
+    if(m){ el('tm-dataora').value = m.data_ora ? localDateTimeInput(m.data_ora) : ''; el('tm-durata').value = m.durata_min||''; meetFill('tm-',m); }
+  } else { el('tm-dataora').value=localDateTimeInput(new Date()); el('tm-durata').value=''; meetFill('tm-',null); }
   el('modal-team-meeting').classList.add('open');
 }
 async function saveTeamMeeting(auto){
@@ -3223,8 +3259,8 @@ async function saveTeamMeeting(auto){
   if(!el('tm-dataora').value){ if(auto) return 'Indica data e ora per il salvataggio automatico.'; msg.textContent='Data e ora sono obbligatorie.'; msg.className='msg err'; return; }
   const payload={ team_id:CURRENT_TEAM, consultant_id:ME.id,
     data_ora:new Date(el('tm-dataora').value).toISOString(),
-    durata_min:el('tm-durata').value?parseInt(el('tm-durata').value):null,
-    sintesi:el('tm-sintesi').value.trim()||null };
+    durata_min:el('tm-durata').value?parseInt(el('tm-durata').value):null };
+  meetRead('tm-',payload);
   const btn=el('tmm-save'); if(!auto){ btn.disabled=true; btn.textContent='Salvataggio…'; }
   let err, row;
   if(EDIT_TEAM_MEETING){ ({error:err}=await sb.from('team_meetings').update(payload).eq('id',EDIT_TEAM_MEETING)); }
