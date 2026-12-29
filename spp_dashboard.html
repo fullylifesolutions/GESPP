@@ -1567,12 +1567,16 @@ async function delOperatorNote(id){
   loadOperatorNotes();
 }
 
-// ---------- TRASFERTE (travel_profiles / travel_trips / travel_trip_days) ----------
+// ---------- TRASFERTE (travel_profiles / travel_trips / travel_trip_expenses) ----------
 // Schede cliente = percorso abituale verso un'azienda assegnata (si compila una
 // volta, precompila ogni trasferta). Trasferta = giorno di partenza e di rientro,
-// km/tariffa una volta sola, spese giorno per giorno. Proprietario e date li
-// timbra il DB; il salvataggio passa da travel_trip_save() (testata + giorni in
-// una sola transazione). Una trasferta già inserita in un documento del
+// km/tariffa una volta sola, spese ANALITICHE: una riga per ogni documento di
+// spesa (data, voce, fornitore, numero, importo, intestata al cliente = N1 in
+// fattura), in travel_trip_expenses. Proprietario e date li timbra il DB; il
+// salvataggio passa da travel_trip_save_spese() (testata + spese in una sola
+// transazione). Le trasferte vecchie hanno le spese nella griglia per giorni
+// (travel_trip_days): si leggono da lì finché non vengono risalvate.
+// Una trasferta già inserita in un documento del
 // gestionale (invoice_id) è in sola lettura, anche per la RLS.
 // km e caselli: Edge Function travel-route (HERE). Il pedaggio in euro resta
 // manuale di proposito: HERE sovrastima in modo irregolare rispetto a Moveo.
@@ -1599,6 +1603,43 @@ function trEur(v){ return '€ '+trR2(v).toLocaleString('it-IT',{minimumFraction
 function trNum(id){ const v=parseFloat(el(id).value); return isFinite(v)&&v>0?v:0; }
 function trRimborso(km,ar,tariffa){ return trR2((Number(km)||0)*(ar?2:1)*(Number(tariffa)||0)); }
 function trDayTotal(d){ return trR2(TR_VOCI.reduce((s,[k])=>s+trR2(d[k]),0)); }
+// Spese di una trasferta: elenco analitico se c'è, altrimenti ricostruito dalla
+// vecchia griglia per giorni (fornitore/numero vuoti, da completare: legacy).
+function trTripSpese(t){
+  const ex=(t&&t.travel_trip_expenses)||[];
+  if(ex.length) return ex.slice().sort((a,b)=>(a.ordine||0)-(b.ordine||0))
+    .map(e=>({voce:e.voce,data_documento:e.data_documento,fornitore:e.fornitore||'',numero_documento:e.numero_documento||'',
+      importo:trR2(e.importo),intestata_cliente:!!e.intestata_cliente,note:e.note||'',
+      tipo_documento:e.tipo_documento||'cartaceo',allegato_path:e.allegato_path||'',allegato_nome:e.allegato_nome||'',tratta:e.tratta||''}));
+  const out=[];
+  ((t&&t.travel_trip_days)||[]).slice().sort((a,b)=>a.giorno.localeCompare(b.giorno)).forEach(d=>
+    TR_VOCI.forEach(([k])=>{ if(trR2(d[k])>0) out.push({voce:k,data_documento:d.giorno,fornitore:'',numero_documento:'',importo:trR2(d[k]),intestata_cliente:false,note:'',tipo_documento:'cartaceo',allegato_path:'',allegato_nome:'',tratta:'',legacy:true}); }));
+  return out;
+}
+function trTripTotal(t){ return trR2(trR2(t.rimborso_km)+trTripSpese(t).reduce((s,e)=>s+trR2(e.importo),0)); }
+function trVoceLabel(k){ return (TR_VOCI.find(([x])=>x===k)||[k,k])[1]; }
+const TR_TIPI_DOC=[['cartaceo','Cartaceo (scontrino/ricevuta/fattura)'],['pdf_email','PDF via email'],['fattura_elettronica','Fattura elettronica (SDI)']];
+// Allegati: bucket privato "trasferte", path '<user id>/<uuid>.<ext>', max 5 MB,
+// PDF o foto. Si caricano al salvataggio della trasferta (mai prima: annullare
+// non lascia file orfani) e i file tolti o sostituiti si cancellano dopo il
+// salvataggio riuscito.
+const TR_ATT_BUCKET='trasferte', TR_ATT_MAX=5*1024*1024;
+const TR_ATT_TIPI={'application/pdf':'pdf','image/jpeg':'jpg','image/png':'png','image/webp':'webp'};
+function trUuid(){
+  if(window.crypto&&crypto.randomUUID) return crypto.randomUUID();
+  const b=crypto.getRandomValues(new Uint8Array(16)); b[6]=(b[6]&15)|64; b[8]=(b[8]&63)|128;
+  const h=[...b].map(x=>x.toString(16).padStart(2,'0')).join('');
+  return `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`;
+}
+// apre un allegato: file appena scelto (non ancora caricato) o già salvato (URL firmato 2 min)
+async function trOpenAtt(e){
+  if(e.allegato_file){ window.open(URL.createObjectURL(e.allegato_file),'_blank'); return; }
+  if(!e.allegato_path) return;
+  const w=window.open('','_blank'); // aperta subito: dopo un await il browser la bloccherebbe
+  const {data,error}=await sb.storage.from(TR_ATT_BUCKET).createSignedUrl(e.allegato_path,120);
+  if(error||!data){ if(w) w.close(); alert('Impossibile aprire l\'allegato: '+(error?error.message:'')); return; }
+  if(w) w.location=data.signedUrl; else window.location.href=data.signedUrl;
+}
 function trCompName(id){ return (TR_COMPANIES.find(c=>c.id===id)||{}).ragione_sociale||'—'; }
 // date in formato YYYY-MM-DD, calcolo in UTC per non risentire dell'ora legale
 function trDateRange(dp,dr){
@@ -1734,13 +1775,13 @@ async function loadTravelProfiles(){
 
 async function loadTrips(){
   const box=el('tr-list'); if(!box) return;
-  const {data,error}=await sb.from('travel_trips').select('*, travel_trip_days(*), companies(ragione_sociale)')
+  const {data,error}=await sb.from('travel_trips').select('*, travel_trip_days(*), travel_trip_expenses(*), companies(ragione_sociale)')
     .eq('owner_id',ME.id).order('data_partenza',{ascending:false});
   if(error){ box.innerHTML=`<div class="empty">Errore: ${escapeHtml(error.message)}</div>`; return; }
   TR_TRIPS=data||[];
   if(!TR_TRIPS.length){ box.innerHTML='<div class="empty" style="padding:14px;">Nessuna trasferta registrata.</div>'; return; }
   box.innerHTML=TR_TRIPS.map(t=>{
-    const tot=trR2(Number(t.rimborso_km)+(t.travel_trip_days||[]).reduce((s,d)=>s+trDayTotal(d),0));
+    const tot=trTripTotal(t);
     const periodo=t.data_partenza===t.data_rientro?fmtDate(t.data_partenza):`${fmtDate(t.data_partenza)} – ${fmtDate(t.data_rientro)}`;
     const stato=t.invoice_id?'<span class="tag-main" style="background:var(--ok-bg);color:var(--ok-ink);">in fattura</span>':'<span class="tag-main">da fatturare</span>';
     return `<div class="sub-item" style="cursor:pointer;" data-id="${t.id}"><div class="li-ic">🧳</div>
@@ -1819,14 +1860,15 @@ async function delTravelProfile(id){
 }
 
 // ── editor trasferta ──
-// TR_EDIT.days: { 'YYYY-MM-DD': {pedaggi,parcheggi,...,note} } — sopravvive ai
-// cambi di data, così allungare/accorciare la trasferta non perde gli importi.
+// TR_EDIT.spese: [{voce,data_documento,fornitore,numero_documento,importo,
+// intestata_cliente,note,auto?,legacy?}] — una riga per documento di spesa;
+// la data è quella del documento e non segue i cambi di date della trasferta.
 async function openTripEditor(tripId, profileId){
   if(!TR_COMPANIES.length) await trLoadCompanies();
   await trLoadVehicles();
   let t=null;
   if(tripId){
-    const {data,error}=await sb.from('travel_trips').select('*, travel_trip_days(*), companies(ragione_sociale)').eq('id',tripId).single();
+    const {data,error}=await sb.from('travel_trips').select('*, travel_trip_days(*), travel_trip_expenses(*), companies(ragione_sociale)').eq('id',tripId).single();
     if(error){ alert('Errore: '+error.message); return; }
     t=data;
   }
@@ -1843,8 +1885,9 @@ async function openTripEditor(tripId, profileId){
     const v=(p&&trVehicle(p.vehicle_id)) || ((!p||p.tariffa_km==null)?TR_VEHICLES.find(x=>x.predefinito):null);
     if(v) veh={id:v.id, nome:v.nome, tariffa:v.tariffa_km};
   }
-  TR_EDIT={id:t?t.id:null, locked:!!(t&&t.invoice_id), days:{}};
-  (t?t.travel_trip_days||[]:[]).forEach(d=>{ TR_EDIT.days[d.giorno]=d; });
+  TR_EDIT={id:t?t.id:null, locked:!!(t&&t.invoice_id), spese:t?trTripSpese(t):[]};
+  TR_EDIT.origPaths=TR_EDIT.spese.map(e=>e.allegato_path).filter(Boolean);
+  const legacy=TR_EDIT.spese.some(e=>e.legacy);
   const dis=TR_EDIT.locked?' disabled':'';
   // azienda di una trasferta esistente non più assegnata: la si mostra comunque
   const compSel=t&&!TR_COMPANIES.find(c=>c.id===t.company_id)
@@ -1883,9 +1926,12 @@ async function openTripEditor(tripId, profileId){
       </div>
       <p style="font-size:11px;color:var(--ink-soft);margin:-6px 0 0;">Nome e tariffa vengono salvati nella trasferta: aggiornare in seguito il veicolo non cambia questa trasferta.</p>
     </div>
-    <div class="section"><div class="sh"><span class="st">🧾 Spese giorno per giorno</span></div>
-      <p style="font-size:12px;color:var(--ink-soft);margin:0 0 8px;">Una riga per ogni giorno della trasferta. Pedaggi: importo reale (ricevuta o <a href="https://moveo.telepass.com/calcolo-pedaggio/" target="_blank" rel="noopener">Moveo</a>).</p>
-      <div style="overflow-x:auto;"><table id="tr-days" style="border-collapse:collapse;width:100%;font-size:13px;"></table></div>
+    <div class="section"><div class="sh"><span class="st">🧾 Spese</span></div>
+      <p style="font-size:12px;color:var(--ink-soft);margin:0 0 8px;">Una riga per ogni scontrino, ricevuta o fattura: in fattura al cliente diventa una voce di rimborso analitica. Spunta <strong>Intestata al cliente</strong> se il documento è intestato a lui (spesa anticipata in nome e per conto, art. 15 → N1). Pedaggi: importo reale (ricevuta o <a href="https://moveo.telepass.com/calcolo-pedaggio/" target="_blank" rel="noopener">Moveo</a>).</p>
+      ${legacy&&!TR_EDIT.locked?'<div class="msg err" style="display:block;">Spese registrate con la vecchia griglia per giorni: completa <strong>fornitore</strong> e <strong>numero documento</strong> di ogni riga prima di salvare.</div>':''}
+      <div style="overflow-x:auto;"><table id="tr-spese" style="border-collapse:collapse;width:100%;font-size:13px;"></table></div>
+      ${TR_EDIT.locked?'':'<button class="ghost small" id="tr-add-spesa" type="button" style="margin-top:8px;">+ Aggiungi spesa</button>'}
+      <datalist id="tr-forn-list"></datalist>
     </div>
     <div class="section"><div class="sh"><span class="st">💶 Riepilogo</span></div><div id="tr-sum"></div></div>
     <div style="display:flex;gap:10px;justify-content:flex-end;margin-bottom:30px;">
@@ -1905,13 +1951,22 @@ async function openTripEditor(tripId, profileId){
     el('tr-vehicle').addEventListener('change',trApplyVehicle);
     el('tr-ar').addEventListener('change',trOnArChange);
     el('tr-save').addEventListener('click',saveTrip);
+    el('tr-add-spesa').addEventListener('click',trAddSpesa);
     if(t) el('tr-del').addEventListener('click',()=>delTrip(t.id));
   }
   TR_EDIT.range=trDateRange(el('tr-dp').value, el('tr-dr').value);
   // nuova trasferta da scheda: pedaggio automatico (vedi trPrefillPedaggi)
   TR_EDIT.autoPed=p?(trR2(p.pedaggio_andata)||null):null;
   trPrefillPedaggi();
-  trRenderDays();
+  trRenderFornitori();
+  trRenderSpese();
+}
+// suggerimenti fornitore: quelli già usati nelle tue trasferte
+function trRenderFornitori(){
+  const set=new Set();
+  TR_TRIPS.forEach(t=>((t.travel_trip_expenses)||[]).forEach(e=>{ if(e.fornitore) set.add(e.fornitore.trim()); }));
+  (TR_EDIT.spese||[]).forEach(e=>{ if(e.fornitore&&e.fornitore.trim()) set.add(e.fornitore.trim()); });
+  const dl=el('tr-forn-list'); if(dl) dl.innerHTML=[...set].sort((a,b)=>a.localeCompare(b,'it')).map(f=>`<option value="${escapeHtml(f)}">`).join('');
 }
 function trRenderProfileOptions(sel){
   const cid=el('tr-company').value;
@@ -1931,29 +1986,33 @@ function trApplyProfile(){
   if(trVehicle(p.vehicle_id)){ el('tr-vehicle').value=p.vehicle_id; trApplyVehicle(); }
   else if(p.tariffa_km!=null||p.veicolo){ el('tr-vehicle').value=''; el('tr-tariffa').value=p.tariffa_km!=null?p.tariffa_km:''; el('tr-veicolo').value=p.veicolo||''; }
   el('tr-calc-res').dataset.caselli=p.caselli||''; el('tr-calc-res').innerHTML=p.caselli?'Caselli: '+escapeHtml(p.caselli):'';
-  trCollectDays();
   // pedaggio automatico solo se non ne è stato scritto nessuno a mano
-  if(TR_EDIT.autoPed||!TR_EDIT.range.some(g=>TR_EDIT.days[g]&&trR2(TR_EDIT.days[g].pedaggi)>0)){
+  if(TR_EDIT.autoPed||!TR_EDIT.spese.some(e=>e.voce==='pedaggi')){
     TR_EDIT.autoPed=trR2(p.pedaggio_andata)||null;
     trPrefillPedaggi();
   }
-  trRenderDays();
+  trRenderSpese();
 }
 // Pedaggio automatico dalla scheda (TR_EDIT.autoPed = pedaggio di sola andata):
-// andata sul primo giorno, ritorno sull'ultimo (stesso giorno = × 2). Finché
-// l'utente non scrive a mano un pedaggio si RICALCOLA a ogni cambio di date o
-// della spunta A/R: prima le date partivano da oggi-oggi, il pedaggio veniva
-// raddoppiato sul primo giorno e restava lì anche allungando la trasferta.
-// Al primo pedaggio scritto a mano autoPed diventa null e non si tocca più nulla.
+// una spesa "pedaggi" di andata il primo giorno e, se A/R, una di ritorno
+// l'ultimo (righe auto). Finché non le tocchi si RICALCOLANO a ogni cambio di
+// date, di A/R o di scheda; appena modifichi una riga automatica (anche solo il
+// fornitore) diventano righe normali e non si tocca più nulla.
 function trPrefillPedaggi(){
+  TR_EDIT.spese=TR_EDIT.spese.filter(e=>!e.auto);
   const ped=TR_EDIT.autoPed; if(!ped||!TR_EDIT.range.length) return;
-  Object.keys(TR_EDIT.days).forEach(g=>{ TR_EDIT.days[g]={...TR_EDIT.days[g], pedaggi:0}; });
   const first=TR_EDIT.range[0], last=TR_EDIT.range[TR_EDIT.range.length-1];
-  TR_EDIT.days[first]={...(TR_EDIT.days[first]||{}), pedaggi:ped};
-  if(el('tr-ar').checked) TR_EDIT.days[last]={...(TR_EDIT.days[last]||{}), pedaggi:trR2(trR2((TR_EDIT.days[last]||{}).pedaggi)+ped)};
+  // tratta proposta dai caselli HERE (al ritorno in ordine inverso): va corretta
+  // con i caselli reali dell'app del telepedaggio
+  const cas=(el('tr-calc-res')&&el('tr-calc-res').dataset.caselli)||'';
+  const casRit=cas?cas.split(' + ').reverse().map(x=>x.split(' → ').reverse().join(' → ')).join(' + '):'';
+  const auto=(data,note,tratta)=>({voce:'pedaggi',data_documento:data,fornitore:'',numero_documento:'',importo:ped,intestata_cliente:false,note,tipo_documento:'pdf_email',allegato_path:'',allegato_nome:'',tratta,auto:true});
+  const righe=[auto(first,'andata',cas)];
+  if(el('tr-ar').checked) righe.push(auto(last,'ritorno',casRit));
+  TR_EDIT.spese=[...righe,...TR_EDIT.spese];
 }
 function trOnArChange(){
-  if(TR_EDIT.autoPed){ trCollectDays(); trPrefillPedaggi(); trRenderDays(); }
+  if(TR_EDIT.autoPed){ trPrefillPedaggi(); trRenderSpese(); }
   else trRenderSummary();
 }
 async function trCalcTripRoute(){
@@ -1970,83 +2029,149 @@ async function trCalcTripRoute(){
   }catch(e){ res.innerHTML=`<span style="color:var(--danger);">${escapeHtml(e.message)}</span>`; }
   btn.disabled=false;
 }
-// legge gli importi dalla tabella in TR_EDIT.days (prima di ridisegnarla)
-function trCollectDays(){
-  document.querySelectorAll('#tr-days [data-g]').forEach(inp=>{
-    const g=inp.dataset.g, k=inp.dataset.k;
-    TR_EDIT.days[g]=TR_EDIT.days[g]||{};
-    TR_EDIT.days[g][k]=k==='note'?inp.value:(parseFloat(inp.value)>0?trR2(inp.value):0);
-  });
-}
 function trOnDatesChange(){
-  trCollectDays();
   const dp=el('tr-dp').value, dr=el('tr-dr').value;
   if(dp&&dr&&dr<dp){ el('tr-dr').value=dp; }
   const nuovo=trDateRange(el('tr-dp').value, el('tr-dr').value);
   if(nuovo.length>61){ alert('Una trasferta può durare al massimo 61 giorni.'); el('tr-dr').value=TR_EDIT.range[TR_EDIT.range.length-1]||dp; return; }
-  // i pedaggi automatici non contano: vengono ricalcolati sulle nuove date
-  const persi=TR_EDIT.range.filter(g=>!nuovo.includes(g)&&TR_EDIT.days[g]&&trR2(trDayTotal(TR_EDIT.days[g])-(TR_EDIT.autoPed?trR2(TR_EDIT.days[g].pedaggi):0))>0);
-  if(persi.length&&!confirm('Con le nuove date escono dalla trasferta giorni con spese già inserite ('+persi.map(fmtDate).join(', ')+').\n\nQueste spese non verranno salvate. Continuare?')){
-    el('tr-dp').value=TR_EDIT.range[0]; el('tr-dr').value=TR_EDIT.range[TR_EDIT.range.length-1]; return;
-  }
+  // la data di una spesa è quella del suo documento: non si sposta con le date
+  // della trasferta (una fattura d'albergo può essere emessa dopo il rientro).
   TR_EDIT.range=nuovo;
   trPrefillPedaggi();
-  trRenderDays();
+  trRenderSpese();
 }
-function trRenderDays(){
-  const dis=TR_EDIT.locked?' disabled':'';
-  const cell='padding:4px;border-bottom:1px solid var(--line);';
-  const inp='margin:0;padding:6px 7px;min-width:78px;font-size:13px;';
-  el('tr-days').innerHTML=`<thead><tr>
-      <th style="${cell}text-align:left;white-space:nowrap;">Giorno</th>
-      ${TR_VOCI.map(([,lab])=>`<th style="${cell}text-align:left;font-weight:500;color:var(--ink-soft);">${lab}</th>`).join('')}
-      <th style="${cell}text-align:right;">Totale</th></tr></thead><tbody>
-    ${TR_EDIT.range.map(g=>{ const d=TR_EDIT.days[g]||{};
-      return `<tr><td style="${cell}white-space:nowrap;">${trWeekday(g)} ${fmtDate(g)}</td>
-        ${TR_VOCI.map(([k])=>`<td style="${cell}"><input type="number" min="0" step="0.01" data-g="${g}" data-k="${k}" value="${trR2(d[k])>0?trR2(d[k]):''}" style="${inp}"${dis}></td>`).join('')}
-        <td style="${cell}text-align:right;font-weight:600;white-space:nowrap;" id="tr-dtot-${g}">${trEur(trDayTotal(d))}</td></tr>`;
-    }).join('')}</tbody>`;
-  el('tr-days').querySelectorAll('input[data-g]').forEach(i=>i.addEventListener('input',()=>{
-    if(i.dataset.k==='pedaggi') TR_EDIT.autoPed=null;
-    trCollectDays();
-    const c=el('tr-dtot-'+i.dataset.g); if(c) c.textContent=trEur(trDayTotal(TR_EDIT.days[i.dataset.g]));
-    trRenderSummary();
-  }));
+function trAddSpesa(){
+  trUnAuto();
+  TR_EDIT.spese.push({voce:'vitto',data_documento:TR_EDIT.range[0]||localToday(),fornitore:'',numero_documento:'',importo:0,intestata_cliente:false,note:'',tipo_documento:'cartaceo',allegato_path:'',allegato_nome:'',tratta:''});
+  trRenderSpese();
+  const rows=document.querySelectorAll('#tr-spese [data-f="fornitore"]'); if(rows.length) rows[rows.length-1].focus();
+}
+// modificare (o aggiungere/togliere) righe ferma il ricalcolo del pedaggio automatico
+function trUnAuto(){
+  if(!TR_EDIT.spese.some(e=>e.auto)) return;
+  TR_EDIT.spese.forEach(e=>{ delete e.auto; }); TR_EDIT.autoPed=null;
+}
+function trRenderSpese(){
+  const lk=TR_EDIT.locked, dis=lk?' disabled':'';
+  const cell='padding:4px;border-bottom:1px solid var(--line);vertical-align:middle;';
+  const inp='margin:0;padding:6px 7px;font-size:13px;';
+  const sp=TR_EDIT.spese;
+  el('tr-spese').innerHTML=!sp.length?`<tbody><tr><td style="${cell}color:var(--ink-soft);">Nessuna spesa.</td></tr></tbody>`:`<thead><tr>
+      ${['Data documento','Voce','Fornitore *','Tipo documento','N. scontrino / fattura','Importo €','Intestata al cliente','Allegato',''].map(h=>`<th style="${cell}text-align:left;font-weight:500;color:var(--ink-soft);white-space:nowrap;">${h}</th>`).join('')}
+    </tr></thead><tbody>${sp.map((e,i)=>`<tr${e.auto?' title="Pedaggio automatico dalla scheda cliente: modificalo per fissarlo"':''}>
+      <td style="${cell}"><input type="date" data-i="${i}" data-f="data_documento" value="${e.data_documento||''}" style="${inp}min-width:128px;"${dis}></td>
+      <td style="${cell}"><select data-i="${i}" data-f="voce" style="${inp}min-width:110px;"${dis}>${TR_VOCI.map(([k,l])=>`<option value="${k}"${e.voce===k?' selected':''}>${l}</option>`).join('')}</select></td>
+      <td style="${cell}"><input type="text" list="tr-forn-list" data-i="${i}" data-f="fornitore" value="${escapeHtml(e.fornitore||'')}" placeholder="${e.auto?'es. Unipol Move, Telepass':'Ragione sociale'}" style="${inp}min-width:160px;"${dis}>${e.voce==='pedaggi'
+        ?`<input type="text" data-i="${i}" data-f="tratta" value="${escapeHtml(e.tratta||'')}" placeholder="Tratta: casello entrata → uscita" title="Caselli effettivi del transito (dall'app del telepedaggio): compaiono in fattura" style="${inp}min-width:160px;margin-top:4px;width:100%;"${dis}>`:''}</td>
+      <td style="${cell}"><select data-i="${i}" data-f="tipo_documento" style="${inp}min-width:150px;"${dis}>${TR_TIPI_DOC.map(([k,l])=>`<option value="${k}"${(e.tipo_documento||'cartaceo')===k?' selected':''}>${l}</option>`).join('')}</select></td>
+      <td style="${cell}"><input type="text" data-i="${i}" data-f="numero_documento" value="${escapeHtml(e.numero_documento||'')}" placeholder="${e.voce==='pedaggi'?'se già disponibile':''}" style="${inp}min-width:110px;"${dis}></td>
+      <td style="${cell}"><input type="number" min="0" step="0.01" data-i="${i}" data-f="importo" value="${trR2(e.importo)>0?trR2(e.importo):''}" style="${inp}min-width:84px;"${dis}></td>
+      <td style="${cell}text-align:center;"><input type="checkbox" data-i="${i}" data-f="intestata_cliente"${e.intestata_cliente?' checked':''} title="Documento intestato al cliente: spesa anticipata in nome e per conto (N1)"${dis}></td>
+      <td style="${cell}white-space:nowrap;">${(e.allegato_path||e.allegato_file)
+        ?`<a href="#" data-att="${i}" title="Apri">📎 ${escapeHtml(trShortName(e.allegato_nome))}</a>${lk?'':` <button class="ghost small" type="button" data-attdel="${i}" title="Togli allegato">✕</button>`}`
+        :(lk?'<span style="color:var(--ink-soft);">—</span>':`<label class="ghost small" style="cursor:pointer;display:inline-block;margin:0;" title="PDF o foto, max 5 MB">Allega<input type="file" accept="application/pdf,image/jpeg,image/png,image/webp" data-attup="${i}" style="display:none;"></label>`)}</td>
+      <td style="${cell}white-space:nowrap;">${e.auto?'<span style="font-size:11px;color:var(--ink-soft);">auto · '+escapeHtml(e.note||'')+'</span> ':''}${lk?'':`<button class="ghost small danger" type="button" data-del="${i}" title="Togli">✕</button>`}</td>
+    </tr>`).join('')}</tbody>`;
+  el('tr-spese').querySelectorAll('[data-att]').forEach(a=>a.addEventListener('click',ev=>{ ev.preventDefault(); trOpenAtt(TR_EDIT.spese[+a.dataset.att]); }));
+  if(!lk){
+    el('tr-spese').querySelectorAll('[data-attup]').forEach(inp=>inp.addEventListener('change',()=>{
+      const f=inp.files&&inp.files[0], e=TR_EDIT.spese[+inp.dataset.attup]; if(!f||!e) return;
+      if(!TR_ATT_TIPI[f.type]){ alert('Formato non ammesso: carica un PDF o una foto (JPG, PNG, WEBP).'); return; }
+      if(f.size>TR_ATT_MAX){ alert('File troppo grande ('+(f.size/1048576).toFixed(1)+' MB): il massimo è 5 MB.'); return; }
+      trUnAuto(); e.allegato_file=f; e.allegato_nome=f.name; e.allegato_path='';
+      trRenderSpese();
+    }));
+    el('tr-spese').querySelectorAll('[data-attdel]').forEach(b=>b.addEventListener('click',()=>{
+      const e=TR_EDIT.spese[+b.dataset.attdel]; if(!e) return;
+      delete e.allegato_file; e.allegato_path=''; e.allegato_nome=''; trRenderSpese();
+    }));
+    el('tr-spese').querySelectorAll('[data-f]').forEach(inp=>{
+      const ev=(inp.type==='checkbox'||inp.tagName==='SELECT')?'change':'input';
+      inp.addEventListener(ev,()=>{
+        const e=TR_EDIT.spese[+inp.dataset.i]; if(!e) return;
+        const f=inp.dataset.f;
+        if(e.auto) trUnAuto();
+        e[f]=f==='intestata_cliente'?inp.checked:(f==='importo'?(parseFloat(inp.value)>0?trR2(inp.value):0):inp.value);
+        if(e.legacy&&(f==='fornitore'||f==='numero_documento')) delete e.legacy;
+        if(f==='voce'){ trRenderSpese(); return; } // mostra/nasconde il campo Tratta
+        trRenderSummary();
+      });
+    });
+    el('tr-spese').querySelectorAll('[data-del]').forEach(b=>b.addEventListener('click',()=>{
+      trUnAuto(); TR_EDIT.spese.splice(+b.dataset.del,1); trRenderSpese();
+    }));
+  }
   trRenderSummary();
 }
+function trShortName(n){ n=String(n||'allegato'); return n.length>22?n.slice(0,12)+'…'+n.slice(-8):n; }
 function trRenderSummary(){
   const rimb=trRimborso(el('tr-km').value, el('tr-ar').checked, el('tr-tariffa').value);
-  const perVoce=TR_VOCI.map(([k,lab])=>[lab, trR2(TR_EDIT.range.reduce((s,g)=>s+trR2((TR_EDIT.days[g]||{})[k]),0))]);
-  const tot=trR2(rimb+perVoce.reduce((s,[,v])=>s+v,0));
+  const sp=TR_EDIT.spese||[];
+  const perVoce=TR_VOCI.map(([k,lab])=>[lab, trR2(sp.filter(e=>e.voce===k).reduce((s,e)=>s+trR2(e.importo),0))]).filter(([,v])=>v>0);
+  const n1=trR2(sp.filter(e=>e.intestata_cliente).reduce((s,e)=>s+trR2(e.importo),0));
+  const tot=trR2(rimb+sp.reduce((s,e)=>s+trR2(e.importo),0));
   const kmTot=trR2((parseFloat(el('tr-km').value)||0)*(el('tr-ar').checked?2:1));
   const riga=(l,v,b)=>`<div style="display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid var(--line);${b?'font-weight:700;font-size:15px;border-bottom:none;padding-top:9px;':''}"><span>${l}</span><span>${trEur(v)}</span></div>`;
-  el('tr-sum').innerHTML=riga(`Rimborso chilometrico <span style="color:var(--ink-soft);font-size:12px;">(${String(kmTot).replace('.',',')} km × € ${(parseFloat(el('tr-tariffa').value)||0).toFixed(4).replace('.',',')})</span>`, rimb)
+  el('tr-sum').innerHTML=riga(`Rimborso chilometrico <span style="color:var(--ink-soft);font-size:12px;">(${String(kmTot).replace('.',',')} km × € ${(parseFloat(el('tr-tariffa').value)||0).toFixed(4).replace('.',',')}) — in fattura è un compenso</span>`, rimb)
     + perVoce.map(([l,v])=>riga(l,v)).join('')
+    + (n1>0?`<div style="font-size:12px;color:var(--ink-soft);padding:4px 0;">di cui intestate al cliente (N1, art. 15): ${trEur(n1)}</div>`:'')
     + riga(`Totale (${TR_EDIT.range.length} ${TR_EDIT.range.length===1?'giorno':'giorni'})`, tot, true);
 }
 async function saveTrip(){
   const msg=el('tr-msg'); msg.className='msg';
-  trCollectDays();
   const company_id=el('tr-company').value, dp=el('tr-dp').value, dr=el('tr-dr').value;
   const partenza=el('tr-da').value.trim(), destinazione=el('tr-a').value.trim();
-  if(!company_id||!dp||!dr||!partenza||!destinazione){ msg.textContent='Azienda, date, partenza e destinazione sono obbligatorie.'; msg.className='msg err'; window.scrollTo(0,0); return; }
-  if(dr<dp){ msg.textContent='Il giorno di rientro non può precedere quello di partenza.'; msg.className='msg err'; window.scrollTo(0,0); return; }
+  const errore=t=>{ msg.innerHTML=t; msg.className='msg err'; window.scrollTo(0,0); };
+  if(!company_id||!dp||!dr||!partenza||!destinazione){ errore('Azienda, date, partenza e destinazione sono obbligatorie.'); return; }
+  if(dr<dp){ errore('Il giorno di rientro non può precedere quello di partenza.'); return; }
+  // ogni spesa è un documento: data, fornitore e importo obbligatori
+  const bad=[];
+  TR_EDIT.spese.forEach((e,i)=>{
+    const m=[]; if(!e.data_documento) m.push('data'); if(!(e.fornitore||'').trim()) m.push('fornitore'); if(!(trR2(e.importo)>0)) m.push('importo');
+    if(m.length) bad.push(`riga ${i+1} (${trVoceLabel(e.voce)}): manca ${m.join(', ')}`);
+  });
+  if(bad.length){ errore('Completa le spese prima di salvare:<br>'+bad.map(escapeHtml).join('<br>')); return; }
+  // i pedaggi si fatturano il mese dopo (Telepass): il numero può mancare senza avviso
+  const senzaNumero=TR_EDIT.spese.filter(e=>e.voce!=='pedaggi'&&!(e.numero_documento||'').trim()).length;
+  if(senzaNumero&&!confirm(`${senzaNumero} ${senzaNumero===1?'spesa è':'spese sono'} senza numero di scontrino/fattura.\n\nSalvare lo stesso?`)) return;
   const p_trip={id:TR_EDIT.id, company_id, profile_id:el('tr-profile').value||null, vehicle_id:el('tr-vehicle').value||null, data_partenza:dp, data_rientro:dr,
     partenza, destinazione, km_andata:Math.max(0,parseFloat(el('tr-km').value)||0), andata_ritorno:el('tr-ar').checked,
     tariffa_km:Math.max(0,parseFloat(el('tr-tariffa').value)||0), veicolo:el('tr-veicolo').value.trim(),
     caselli:el('tr-calc-res').dataset.caselli||'', descrizione:el('tr-desc').value.trim()};
-  const p_days=TR_EDIT.range.map(g=>{ const d=TR_EDIT.days[g]||{}; const o={giorno:g}; TR_VOCI.forEach(([k])=>{ o[k]=trR2(d[k]); }); return o; });
   const btn=el('tr-save'); btn.disabled=true; btn.textContent='Salvataggio…';
-  const {error}=await sb.rpc('travel_trip_save',{p_trip, p_days});
-  btn.disabled=false; btn.textContent='Salva trasferta';
-  if(error){ msg.textContent='Errore: '+error.message; msg.className='msg err'; window.scrollTo(0,0); return; }
+  const fine=()=>{ btn.disabled=false; btn.textContent='Salva trasferta'; };
+  // 1) allegati nuovi: caricati ora; se qualcosa va storto si tolgono e non si salva nulla
+  const caricati=[], st=sb.storage.from(TR_ATT_BUCKET);
+  const annulla=async()=>{ if(caricati.length) await st.remove(caricati); };
+  for(const e of TR_EDIT.spese){
+    if(!e.allegato_file) continue;
+    const path=`${ME.id}/${trUuid()}.${TR_ATT_TIPI[e.allegato_file.type]||'bin'}`;
+    const {error:upErr}=await st.upload(path,e.allegato_file,{contentType:e.allegato_file.type,upsert:false});
+    if(upErr){ await annulla(); fine(); errore('Errore nel caricamento di "'+escapeHtml(e.allegato_nome)+'": '+escapeHtml(upErr.message)); return; }
+    caricati.push(path); e._nuovoPath=path;
+  }
+  const p_expenses=TR_EDIT.spese.map(e=>({voce:e.voce, data_documento:e.data_documento, fornitore:e.fornitore.trim(),
+    numero_documento:(e.numero_documento||'').trim(), importo:trR2(e.importo), intestata_cliente:!!e.intestata_cliente,
+    note:e.auto?'':(e.note||''), tipo_documento:e.tipo_documento||'cartaceo',
+    tratta:e.voce==='pedaggi'?(e.tratta||'').trim():'',
+    allegato_path:e._nuovoPath||e.allegato_path||'', allegato_nome:(e._nuovoPath||e.allegato_path)?(e.allegato_nome||''):''}));
+  // 2) trasferta + spese in una transazione
+  const {error}=await sb.rpc('travel_trip_save_spese',{p_trip, p_expenses});
+  if(error){ await annulla(); TR_EDIT.spese.forEach(e=>{ delete e._nuovoPath; }); fine(); errore('Errore: '+escapeHtml(error.message)); return; }
+  // 3) allegati tolti o sostituiti: si cancellano solo ora (un errore qui lascia un file orfano, non perde dati)
+  const tenuti=new Set(p_expenses.map(e=>e.allegato_path).filter(Boolean));
+  const vecchi=(TR_EDIT.origPaths||[]).filter(x=>!tenuti.has(x));
+  if(vecchi.length) await st.remove(vecchi);
+  fine();
   goTab('trasferte');
 }
 async function delTrip(id){
   if(!confirm('Eliminare questa trasferta e tutte le sue spese?')) return;
+  const paths=(TR_EDIT&&TR_EDIT.id===id?TR_EDIT.origPaths:[])||[];
   const {data,error}=await sb.from('travel_trips').delete().eq('id',id).select('id');
   if(error){ alert('Errore: '+error.message); return; }
   if(!data||!data.length){ alert('Non è possibile eliminarla: è già in un documento o non è tua.'); return; }
+  if(paths.length) await sb.storage.from(TR_ATT_BUCKET).remove(paths);
   goTab('trasferte');
 }
 

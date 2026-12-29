@@ -47,3 +47,19 @@ trasferta salva una COPIA di nome/tariffa, così le note spese passate non
 cambiano. Pedaggio automatico dalla scheda (`TR_EDIT.autoPed`): andata primo
 giorno, ritorno ultimo, ricalcolato a ogni cambio date/A-R finché l'utente non
 scrive un pedaggio a mano.
+
+**Spese analitiche delle trasferte (dicembre 2026).** Ogni spesa è una riga di
+`travel_trip_expenses` (voce, data documento, fornitore obbligatorio, numero,
+importo, `intestata_cliente` = anticipazione art. 15 → N1 in fattura, tipo
+documento, `tratta` solo per i pedaggi) salvata con l'RPC
+`travel_trip_save_spese`, che cancella e reinserisce tutte le spese della
+trasferta: l'id di una spesa NON è stabile, l'allegato è legato a
+`allegato_path`. Le vecchie trasferte su `travel_trip_days` (griglia per
+giorno, senza fornitore) si leggono ancora e si convertono al primo
+salvataggio. Il numero del pedaggio è facoltativo (la fattura del telepedaggio
+arriva il mese dopo). Allegati: bucket privato `trasferte`, path
+`<user_id>/<uuid>.<ext>`, PDF/JPG/PNG/WEBP max 5 MB; caricati solo al
+salvataggio riuscito, i file tolti si cancellano dopo, quindi annullare non
+lascia orfani; lettura proprietario + admin (il gestionale li apre con URL
+firmati). La stessa regola delle righe in fattura vive nel gestionale
+(`tripRows`): chi cambia campi qui deve aggiornarla anche lì.

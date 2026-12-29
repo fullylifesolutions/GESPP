@@ -594,3 +594,209 @@ end; $$;
 grant select, insert, update, delete on public.travel_vehicles to authenticated;
 revoke execute on function public.travel_trip_save(jsonb, jsonb) from public, anon;
 grant  execute on function public.travel_trip_save(jsonb, jsonb) to authenticated;
+
+
+-- ============================================================================
+-- AGGIUNTA 2026-12: spese analitiche + allegati (Desktop/trasferte_spese_analitiche.sql)
+-- ============================================================================
+create table if not exists public.travel_trip_expenses (
+    id                uuid primary key default gen_random_uuid(),   -- serve a fn_audit_write
+    trip_id           uuid not null references public.travel_trips(id) on delete cascade,
+    ordine            integer not null default 0,
+    voce              text not null check (voce in ('pedaggi','parcheggi','trasporti','vitto','alloggio','altre')),
+    data_documento    date not null,
+    fornitore         text not null check (btrim(fornitore) <> ''),
+    numero_documento  text,
+    importo           numeric(10,2) not null check (importo > 0),
+    -- documento di spesa intestato al cliente: in fattura diventa N1 (art. 15 DPR 633/72)
+    intestata_cliente boolean not null default false,
+    note              text,
+    created_at        timestamptz not null default now()
+);
+create index if not exists idx_trip_expenses_trip on public.travel_trip_expenses(trip_id);
+
+-- Tipo di documento e allegato (PDF o foto dello scontrino) nel bucket privato
+-- "trasferte", path '<user_id del proprietario>/<uuid>.<ext>'. Il path è
+-- legato alla spesa tramite allegato_path (le righe vengono ricreate a ogni
+-- salvataggio: l'id della riga cambia, il path no).
+alter table public.travel_trip_expenses
+    add column if not exists tipo_documento text not null default 'cartaceo',
+    add column if not exists allegato_path  text,
+    add column if not exists allegato_nome  text,
+    -- pedaggi: caselli effettivi (es. dall'app del telepedaggio), finisce in fattura
+    add column if not exists tratta         text;
+alter table public.travel_trip_expenses drop constraint if exists travel_trip_expenses_tipo_documento_check;
+alter table public.travel_trip_expenses add constraint travel_trip_expenses_tipo_documento_check
+    check (tipo_documento in ('pdf_email','fattura_elettronica','cartaceo'));
+
+alter table public.travel_trip_expenses enable row level security;
+
+-- Audit (dati non sanitari: full, come gli altri travel_*)
+drop trigger if exists trg_audit_travel_trip_expenses on public.travel_trip_expenses;
+create trigger trg_audit_travel_trip_expenses after insert or update or delete on public.travel_trip_expenses
+    for each row execute function public.fn_audit_write('full');
+
+-- Stesse regole di travel_trip_days: lettura a chi vede la trasferta (la
+-- sottoquery passa dalla RLS di travel_trips: proprietario + admin);
+-- scrittura solo se la trasferta è tua e non è già in un documento.
+drop policy if exists travel_exp_select on public.travel_trip_expenses;
+create policy travel_exp_select on public.travel_trip_expenses
+    for select using ( exists (select 1 from public.travel_trips t where t.id = travel_trip_expenses.trip_id) );
+drop policy if exists travel_exp_write on public.travel_trip_expenses;
+create policy travel_exp_write on public.travel_trip_expenses
+    for all using ( exists (select 1 from public.travel_trips t
+                            where t.id = travel_trip_expenses.trip_id
+                              and t.owner_id = auth.uid() and t.invoice_id is null) )
+    with check ( exists (select 1 from public.travel_trips t
+                         where t.id = travel_trip_expenses.trip_id
+                           and t.owner_id = auth.uid() and t.invoice_id is null) );
+
+-- Grant espliciti (da 2026-10-30 Supabase non li concede più in automatico)
+grant select, insert, update, delete on public.travel_trip_expenses to authenticated;
+
+-- Salvataggio trasferta + spese in UNA transazione. Testata identica a
+-- travel_trip_save (vehicle_id compreso); al posto dei giorni riceve l'elenco
+-- delle spese e svuota la vecchia griglia della trasferta.
+--   p_expenses: [{voce, data_documento, fornitore, numero_documento, importo,
+--                 intestata_cliente, note, tipo_documento, allegato_path, allegato_nome, tratta}]
+create or replace function public.travel_trip_save_spese(p_trip jsonb, p_expenses jsonb)
+returns uuid language plpgsql security invoker set search_path = public
+as $$
+declare
+    v_id  uuid := nullif(p_trip->>'id','')::uuid;
+    v_dp  date := nullif(p_trip->>'data_partenza','')::date;
+    v_dr  date := nullif(p_trip->>'data_rientro','')::date;
+    v_veh uuid;
+    v_n   integer;
+begin
+    if v_dp is null or v_dr is null or v_dr < v_dp then
+        raise exception 'Date della trasferta non valide' using errcode = '22023';
+    end if;
+    select v.id into v_veh from public.travel_vehicles v
+     where v.id = nullif(p_trip->>'vehicle_id','')::uuid;
+
+    if v_id is null then
+        insert into public.travel_trips (company_id, profile_id, vehicle_id, data_partenza, data_rientro,
+            partenza, destinazione, km_andata, andata_ritorno, tariffa_km, veicolo, caselli, descrizione)
+        values (
+            (p_trip->>'company_id')::uuid,
+            nullif(p_trip->>'profile_id','')::uuid,
+            v_veh,
+            v_dp, v_dr,
+            p_trip->>'partenza', p_trip->>'destinazione',
+            coalesce(nullif(p_trip->>'km_andata','')::numeric, 0),
+            coalesce((p_trip->>'andata_ritorno')::boolean, true),
+            coalesce(nullif(p_trip->>'tariffa_km','')::numeric, 0),
+            nullif(p_trip->>'veicolo',''), nullif(p_trip->>'caselli',''), nullif(p_trip->>'descrizione','')
+        )
+        returning id into v_id;
+    else
+        update public.travel_trips set
+            company_id     = (p_trip->>'company_id')::uuid,
+            profile_id     = nullif(p_trip->>'profile_id','')::uuid,
+            vehicle_id     = v_veh,
+            data_partenza  = v_dp,
+            data_rientro   = v_dr,
+            partenza       = p_trip->>'partenza',
+            destinazione   = p_trip->>'destinazione',
+            km_andata      = coalesce(nullif(p_trip->>'km_andata','')::numeric, 0),
+            andata_ritorno = coalesce((p_trip->>'andata_ritorno')::boolean, true),
+            tariffa_km     = coalesce(nullif(p_trip->>'tariffa_km','')::numeric, 0),
+            veicolo        = nullif(p_trip->>'veicolo',''),
+            caselli        = nullif(p_trip->>'caselli',''),
+            descrizione    = nullif(p_trip->>'descrizione','')
+        where id = v_id;
+        get diagnostics v_n = row_count;
+        -- 0 righe = la RLS l'ha esclusa: non è tua o è già in un documento
+        if v_n = 0 then
+            raise exception 'Trasferta non modificabile: è già stata inserita in un documento oppure non è tua'
+                using errcode = '42501';
+        end if;
+    end if;
+
+    -- le spese ora vivono qui: la vecchia griglia della trasferta si svuota
+    delete from public.travel_trip_days where trip_id = v_id;
+    delete from public.travel_trip_expenses where trip_id = v_id;
+    -- un allegato può essere solo un file tuo (cartella = tuo user id)
+    if exists (select 1 from jsonb_array_elements(coalesce(p_expenses, '[]'::jsonb)) d
+               where nullif(d->>'allegato_path','') is not null
+                 and split_part(d->>'allegato_path','/',1) <> auth.uid()::text) then
+        raise exception 'Allegato non valido' using errcode = '42501';
+    end if;
+    insert into public.travel_trip_expenses (trip_id, ordine, voce, data_documento, fornitore,
+        numero_documento, importo, intestata_cliente, note, tipo_documento, allegato_path, allegato_nome, tratta)
+    select v_id,
+           e.ord::integer,
+           e.d->>'voce',
+           (e.d->>'data_documento')::date,
+           btrim(e.d->>'fornitore'),
+           nullif(btrim(coalesce(e.d->>'numero_documento','')),''),
+           round((e.d->>'importo')::numeric, 2),
+           coalesce((e.d->>'intestata_cliente')::boolean, false),
+           nullif(btrim(coalesce(e.d->>'note','')),''),
+           coalesce(nullif(e.d->>'tipo_documento',''), 'cartaceo'),
+           nullif(e.d->>'allegato_path',''),
+           nullif(e.d->>'allegato_nome',''),
+           nullif(btrim(coalesce(e.d->>'tratta','')),'')
+    from jsonb_array_elements(coalesce(p_expenses, '[]'::jsonb)) with ordinality as e(d, ord);
+    -- i check della tabella (voce valida, fornitore non vuoto, importo > 0)
+    -- fanno fallire tutto il salvataggio: nessuna trasferta salvata a metà.
+
+    return v_id;
+end; $$;
+
+revoke execute on function public.travel_trip_save_spese(jsonb, jsonb) from public, anon;
+grant  execute on function public.travel_trip_save_spese(jsonb, jsonb) to authenticated;
+
+-- ----------------------------------------------------------------------------
+-- Allegati delle spese: bucket PRIVATO "trasferte", max 5 MB, PDF o foto.
+-- Lettura: il proprietario (cartella = suo user id) e l'admin (che fattura le
+-- trasferte di tutti dal gestionale). Caricamento: solo nella propria cartella.
+-- Cancellazione: solo i propri file e mai quelli di una spesa di una trasferta
+-- già inserita in un documento (quella trasferta è bloccata).
+-- Nessuna policy di update: un file non si sovrascrive, se ne carica uno nuovo.
+-- ----------------------------------------------------------------------------
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values ('trasferte', 'trasferte', false, 5242880,
+        array['application/pdf','image/jpeg','image/png','image/webp'])
+on conflict (id) do update
+set public = excluded.public,
+    file_size_limit = excluded.file_size_limit,
+    allowed_mime_types = excluded.allowed_mime_types;
+
+drop policy if exists trasferte_read on storage.objects;
+create policy trasferte_read on storage.objects
+    for select to authenticated
+    using (bucket_id = 'trasferte'
+           and (split_part(name,'/',1) = auth.uid()::text or public.is_admin()));
+
+drop policy if exists trasferte_insert on storage.objects;
+create policy trasferte_insert on storage.objects
+    for insert to authenticated
+    with check (bucket_id = 'trasferte' and split_part(name,'/',1) = auth.uid()::text);
+
+drop policy if exists trasferte_delete on storage.objects;
+create policy trasferte_delete on storage.objects
+    for delete to authenticated
+    using (bucket_id = 'trasferte' and split_part(name,'/',1) = auth.uid()::text
+           and not exists (select 1 from public.travel_trip_expenses e
+                           join public.travel_trips t on t.id = e.trip_id
+                           where e.allegato_path = storage.objects.name
+                             and t.invoice_id is not null));
+
+-- Verifica: tutte le righe devono avere n = 1 (policy = 3)
+select 'tabella' as cosa, count(*)::text as n from information_schema.tables
+ where table_schema='public' and table_name='travel_trip_expenses'
+union all
+select 'colonne allegato', count(*)::text from information_schema.columns
+ where table_schema='public' and table_name='travel_trip_expenses' and column_name='allegato_path'
+union all
+select 'colonna tratta', count(*)::text from information_schema.columns
+ where table_schema='public' and table_name='travel_trip_expenses' and column_name='tratta'
+union all
+select 'funzione', count(*)::text from pg_proc where proname='travel_trip_save_spese'
+union all
+select 'bucket trasferte', count(*)::text from storage.buckets where id='trasferte'
+union all
+select 'policy bucket', count(*)::text from pg_policies
+ where schemaname='storage' and tablename='objects' and policyname like 'trasferte_%';
